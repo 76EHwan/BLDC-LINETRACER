@@ -1,5 +1,6 @@
 #include "main.h"
 #include "cmsis_gcc.h"
+#include <math.h>
 
 #include "button.h"
 #include "buzzer.h"
@@ -223,12 +224,12 @@ void ADC3_IRQ_Cplt_Handler() {
 	uint8_t phys = Scan_Slot_To_Phys(idx);
 	uint16_t raw = *adc3_buffer;
 	static uint8_t normalized;
+	(void) state;
 	if (IR_Sensor.is_calibration) {
+		// 연속값 판정: ISR에서는 0/1을 만들지 않는다. 판정은 Sensor_Get_Position()이 2 kHz로
+		// 실시간 흰/검 기준에 대한 비율(0~1)로 한다.
 		normalized = Sensor_Normalize(phys);
-		state &= ~(0x01 << phys);
-		state |= ((normalized > IR_Sensor.data->threshold) << phys);
 		IR_Sensor.data->normalized[phys] = normalized;
-		IR_Sensor.data->state = state;
 	}
 	IR_Sensor.data->raw[phys] = raw;
 	idx = (idx + 1) % SCAN_CYCLE_LEN;
@@ -247,8 +248,9 @@ typedef enum {
 } MarkerState_t;
 
 static MarkerState_t g_marker_state = MARKER_STATE_IDLE;
-static uint16_t g_left_on_count = 0;
-static uint16_t g_right_on_count = 0;
+// 연속값 판정: 켜진 '횟수' 대신 마커 세기(0~1)를 누적한 값. 반만 걸친 샘플은 0.5만 더해진다.
+static float32_t g_left_on_count = 0.0f;
+static float32_t g_right_on_count = 0.0f;
 static uint8_t g_left_src_mask = 0;
 static uint8_t g_right_src_mask = 0;
 static uint16_t g_accum_center_state = 0;
@@ -267,6 +269,78 @@ static uint8_t cross_state = 0;
 static uint16_t g_cross_accum_mask = 0;
 static uint8_t g_cross_event_pending = 0;
 
+// ==============================================
+// 연속값(soft) 판정
+// ==============================================
+// 고정 threshold 대신 주행 중 계속 따라가는 흰/검 기준으로 각 센서를 0~1 '점등 비율'로 바꾼다.
+//   soft[i] = (normalized[i] - ref_black) / (ref_white - ref_black), 0~1로 자름
+// 교차로·마커 판정은 이 비율의 합(실효 점등 개수)과 누적 세기로 한다.
+// state 비트(soft >= 0.5)는 틈(gap) 구조 파악과 기존 코드(drive.c, LCD) 호환용으로만 만든다.
+#define SOFT_LIT          0.5f      // 틈/구조 파악용 상대 기준: 실시간 흰-검 폭의 절반
+#define SOFT_REF_ALPHA    0.002f    // 2 kHz 호출 기준 시정수 약 0.25 s
+#define SOFT_MIN_SPAN     40.0f     // 흰-검 기준 폭 하한 (정규화 단위)
+static float32_t g_ref_white = 255.0f;
+static float32_t g_ref_black[NUM_SENSORS];   // 채널별 바닥 기준 (조명이 바뀌면 채널마다 다르게 움직임)
+static float32_t g_soft[NUM_SENSORS];
+static float32_t g_cross_accum_f[LINE_N_SENSORS];
+static volatile float32_t g_mark_left_f = 0.0f;
+static volatile float32_t g_mark_right_f = 0.0f;
+
+static uint32_t Soft_Update(void) {
+	uint32_t st = 0;
+	for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+		float32_t span = g_ref_white - g_ref_black[i];
+		if (span < SOFT_MIN_SPAN)
+			span = SOFT_MIN_SPAN;
+		float32_t f = ((float32_t) IR_Sensor.data->normalized[i] - g_ref_black[i]) / span;
+		if (f < 0.0f) f = 0.0f;
+		if (f > 1.0f) f = 1.0f;
+		g_soft[i] = f;
+		st |= (uint32_t) (f >= SOFT_LIT) << i;
+	}
+	IR_Sensor.data->state = st;   // 호환용
+	return st;
+}
+
+static float32_t Soft_Sum(uint16_t mask) {
+	float32_t s = 0.0f;
+	for (uint8_t i = 0; i < LINE_N_SENSORS; i++) {
+		if (mask & (1U << i))
+			s += g_soft[i];
+	}
+	return s;
+}
+
+// 흰/검 기준 갱신: 상태(교차로·로스트)와 관계없이 매 호출마다.
+//   흰 기준 = 18채널 최대값 (라인이 하나라도 있으면 그 밝기)
+//   검 기준 = 채널별, 그 채널이 지금 어두운 쪽(흰 기준과의 중간 아래)일 때만 따라감
+// 라인이 아예 없으면 흰 기준이 바닥으로 내려와 폭이 SOFT_MIN_SPAN으로 줄고 → 비율이 0 → 로스트.
+static uint8_t g_soft_snap = 1;   // 주행 시작 첫 프레임은 바로 맞춤
+static void Soft_Ref_Track(void) {
+	float32_t peak = 0.0f, floor_v = 255.0f;
+	for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+		const float32_t v = (float32_t) IR_Sensor.data->normalized[i];
+		if (v > peak) peak = v;
+		if (v < floor_v) floor_v = v;
+	}
+	if (g_soft_snap) {
+		g_soft_snap = 0;
+		g_ref_white = peak;
+		const float32_t mid = 0.5f * (peak + floor_v);
+		for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+			const float32_t v = (float32_t) IR_Sensor.data->normalized[i];
+			g_ref_black[i] = (v < mid) ? v : floor_v;
+		}
+		return;
+	}
+	g_ref_white += SOFT_REF_ALPHA * (peak - g_ref_white);
+	for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+		const float32_t v = (float32_t) IR_Sensor.data->normalized[i];
+		if (v < 0.5f * (g_ref_black[i] + g_ref_white))
+			g_ref_black[i] += SOFT_REF_ALPHA * (v - g_ref_black[i]);
+	}
+}
+
 void Sensor_Reset_Position(void) {
 	prev_peak_idx = LINE_N_SENSORS / 2;
 	prev_position = 0.0f;
@@ -276,6 +350,7 @@ void Sensor_Reset_Position(void) {
 	g_cross_accum_mask = 0;
 	g_cross_event_pending = 0;
 	IR_Sensor.is_cross = 0;
+	g_soft_snap = 1;
 	Sensor_Conv_Reset();
 }
 
@@ -288,7 +363,9 @@ float32_t Sensor_Get_Position(void) {
 	int8_t current_peak_idx = LINE_N_SENSORS / 2;
 	uint8_t is_cross_line = 0;
 
-	uint16_t state16 = (uint16_t) (IR_Sensor.data->state & 0xFFFF);
+	Soft_Ref_Track();
+	const uint32_t soft_state = Soft_Update();
+	uint16_t state16 = (uint16_t) (soft_state & 0xFFFF);
 
 	float32_t best_metric = -1e9f;
 	const float32_t cgain = IR_Sensor.data->conv_gain;
@@ -362,9 +439,11 @@ float32_t Sensor_Get_Position(void) {
 
 		// 교차로 판정 시에는 갭으로 분리된 독립 사이드 마커 비트를 제외한 순수 라인 영역만 검사
 		uint16_t line_check_state = state16 & ~(left_marker_bits | right_marker_bits);
-		uint8_t active_in_window = __builtin_popcount(line_check_state & window_mask);
-		uint8_t active_out_window = __builtin_popcount(line_check_state & ~window_mask);
-		uint8_t total_active = active_in_window + active_out_window;
+		// 연속값 판정: 켜진 센서 '개수' 대신 점등 비율의 합(실효 점등 개수)
+		const uint16_t line_region = (uint16_t) (0xFFFFU & ~(left_marker_bits | right_marker_bits));
+		const float32_t active_in_window = Soft_Sum(line_region & (uint16_t) window_mask);
+		const float32_t active_out_window = Soft_Sum(line_region & (uint16_t) ~window_mask);
+		const float32_t total_active = active_in_window + active_out_window;
 
 		uint8_t left_adjacent = 0, right_adjacent = 0;
 		if (search_start >= 1 && (line_check_state & (1U << (search_start - 1)))) left_adjacent = 1;
@@ -378,10 +457,11 @@ float32_t Sensor_Get_Position(void) {
 		// 1) total_active >= 5: 단일 20mm 라인은 센서 간격(10.9mm)상 최대 3~4개만 켤 수 있으므로 5개 이상은 100% 교차선
 		// 2) active_out_window >= 3: 윈도우 외곽 센서 3개 이상 활성은 교차선 통과
 		// 3) has_continuous_cross와 결합된 윈도우 확장 조건
-		uint8_t cross_condition = (total_active >= 5) || (active_out_window >= 3) ||
+		// 반만 걸친 센서는 0.5로 세므로 개수 기준(5 / 3 / 4)보다 0.5씩 낮춘다
+		uint8_t cross_condition = (total_active >= 4.5f) || (active_out_window >= 2.5f) ||
 		                          (has_continuous_cross && (
-		                              (total_active >= 4) ||
-		                              (active_in_window >= 4)));
+		                              (total_active >= 3.5f) ||
+		                              (active_in_window >= 3.5f)));
 
 		if (cross_state == 0) {
 			if (cross_condition) {
@@ -390,6 +470,8 @@ float32_t Sensor_Get_Position(void) {
 				is_cross_line = 1;
 				current_peak_idx = prev_peak_idx; // 메인 라인 피크 위치 보존 (zero position shift 시에도 피크 불변)
 				g_cross_accum_mask = state16;
+				for (uint8_t k = 0; k < LINE_N_SENSORS; k++)
+					g_cross_accum_f[k] = g_soft[k];
 			} else {
 				// 정상 단일 라인: 윈도우 내 피크 탐색
 				for (int8_t i = search_start; i <= search_end; i++) {
@@ -407,18 +489,24 @@ float32_t Sensor_Get_Position(void) {
 		} else {
 			// 크로스 상태 유지 중: 교차선 통과 중 센서 누적
 			g_cross_accum_mask |= state16;
+			for (uint8_t k = 0; k < LINE_N_SENSORS; k++) {
+				if (g_soft[k] > g_cross_accum_f[k])
+					g_cross_accum_f[k] = g_soft[k];
+			}
 
-			uint8_t markers_active = (IR_Sensor.data->state & ((1U << LEFT_MARK_SENSOR_INDEX) | (1U << RIGHT_MARK_SENSOR_INDEX))) != 0;
-			uint8_t raw_out_window = __builtin_popcount(state16 & ~window_mask);
+			uint8_t markers_active = (g_soft[LEFT_MARK_SENSOR_INDEX] >= SOFT_LIT) || (g_soft[RIGHT_MARK_SENSOR_INDEX] >= SOFT_LIT);
+			const float32_t raw_out_window = Soft_Sum((uint16_t) ~window_mask);
 
 			// 탈출 조건: 교차선이 완전히 통과하여 단일 라인으로 복귀하고 외곽 마커 센서 및 메인바 외곽 센서(IR_0..15)가 완전히 꺼졌는지 확인
-			if (!markers_active && raw_out_window == 0 && active_in_window <= 3) {
+			if (!markers_active && raw_out_window < 0.5f && active_in_window <= 3.0f) {
 				cross_state = 0;
 				is_cross_line = 0;
 
-				// 교차로 통과 완료 판정: 교차선은 센서바 전역(0~15)을 가로지르므로 누적 센서 수 >= 12
-				uint8_t cross_pop = __builtin_popcount(g_cross_accum_mask);
-				if (cross_pop >= 12) {
+				// 교차로 통과 완료 판정: 채널별 최대 점등 비율의 합 >= 11.5 (개수 기준 12에 대응)
+				float32_t cross_cov = 0.0f;
+				for (uint8_t k = 0; k < LINE_N_SENSORS; k++)
+					cross_cov += g_cross_accum_f[k];
+				if (cross_cov >= 11.5f) {
 					g_cross_event_pending = 1;
 				}
 				g_cross_accum_mask = 0;
@@ -464,10 +552,10 @@ float32_t Sensor_Get_Position(void) {
 
 	// 2. 센서바 최외곽 끝단(IR_0..2, IR_13..15) 보조 - Bit 1
 	if (!is_cross_line && cross_state == 0) {
-		if (current_peak_idx >= 5 && (state16 & 0x0007)) {
+		if (current_peak_idx >= 5 && Soft_Sum(0x0007) >= SOFT_LIT) {
 			mark_left |= 0x02;
 		}
-		if (current_peak_idx <= 10 && (state16 & 0xE000)) {
+		if (current_peak_idx <= 10 && Soft_Sum(0xE000) >= SOFT_LIT) {
 			mark_right |= 0x02;
 		}
 	}
@@ -475,6 +563,17 @@ float32_t Sensor_Get_Position(void) {
 	if (!is_cross_line) {
 		if (!(state16 & 0xFFE0)) mark_left = 0;
 		if (!(state16 & 0x07FF)) mark_right = 0;
+	}
+
+	// 마커 세기(0~1): 상태 머신이 켜진 횟수 대신 이 값을 누적한다
+	{
+		float32_t lf = 0.0f, rf = 0.0f;
+		if (mark_left & 0x01) lf = g_soft[LEFT_MARK_SENSOR_INDEX];
+		if (mark_left & 0x02) { const float32_t e = fminf(1.0f, Soft_Sum(0x0007)); if (e > lf) lf = e; }
+		if (mark_right & 0x01) rf = g_soft[RIGHT_MARK_SENSOR_INDEX];
+		if (mark_right & 0x02) { const float32_t e = fminf(1.0f, Soft_Sum(0xE000)); if (e > rf) rf = e; }
+		g_mark_left_f = lf;
+		g_mark_right_f = rf;
 	}
 
 	IR_Sensor.data->mark_left = mark_left;
@@ -515,7 +614,14 @@ float32_t Sensor_Get_Position(void) {
 		post_cut_grace--;
 	}
 
-	if (raw_sum > IR_Sensor.data->line_lost_sum_min) {
+	// 라인 로스트도 실시간 흰/검 기준의 점등 비율 합으로 판단 (바닥 밝기가 변해도 기준이 따라감)
+	uint16_t calc_mask = 0;
+	for (int8_t i = calc_start; i <= calc_end; i++)
+		calc_mask |= (uint16_t) (1U << i);
+	const float32_t soft_sum255 = Soft_Sum(calc_mask) * 255.0f;
+	(void) raw_sum;
+
+	if (soft_sum255 > (float32_t) IR_Sensor.data->line_lost_sum_min) {
 		IR_Sensor.is_lost_position = 0;
 		lost_counter = 0;
 
@@ -672,8 +778,8 @@ CrossEvent_t Cross_Detect_Update(void) {
 		case MARKER_STATE_IDLE:
 			if (left_marker || right_marker) {
 				g_marker_state = MARKER_STATE_READING;
-				g_left_on_count = left_marker ? 1 : 0;
-				g_right_on_count = right_marker ? 1 : 0;
+				g_left_on_count = left_marker ? g_mark_left_f : 0.0f;
+				g_right_on_count = right_marker ? g_mark_right_f : 0.0f;
 				g_left_src_mask = left_marker;
 				g_right_src_mask = right_marker;
 				g_marker_on_count = 1;
@@ -685,11 +791,11 @@ CrossEvent_t Cross_Detect_Update(void) {
 			break;
 		case MARKER_STATE_READING:
 			if (left_marker) {
-				g_left_on_count++;
+				g_left_on_count += g_mark_left_f;   // 켜진 횟수 대신 세기 누적
 				g_left_src_mask |= left_marker;
 			}
 			if (right_marker) {
-				g_right_on_count++;
+				g_right_on_count += g_mark_right_f;
 				g_right_src_mask |= right_marker;
 			}
 
