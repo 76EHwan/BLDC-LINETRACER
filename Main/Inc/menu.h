@@ -35,6 +35,7 @@ void FOC_Menu_SaveToSD(void);
 void FOC_Menu_LoadFromSD(void);
 
 void Update_Threshold(void);
+void Update_Soft_Mode(void);
 void Update_Line_Lost_Sum_Min(void);
 void Update_Base_Mps(void);
 void Update_Base_Accel(void);

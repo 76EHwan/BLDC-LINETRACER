@@ -52,6 +52,10 @@ typedef struct {
 	// conv_gain = 0: legacy raw normalized[] weights only.
 	int16_t conv[LINE_N_SENSORS];
 	float32_t conv_gain;
+
+	// 1 = 연속값(soft) 판정: 실시간 흰/검 기준에 대한 점등 비율로 교차로·마커·로스트 판정
+	// 0 = 기존 방식: normalized > threshold 0/1로 같은 로직을 돌림 (실차 비교용)
+	uint16_t soft_mode;
 } SensorData_TypeDef;
 
 typedef struct {
@@ -104,6 +108,8 @@ void Sensor_Calibration();
 void Sensor_Raw_Printf();
 void Sensor_Normalize_Printf();
 void Sensor_State_Printf();
+void Sensor_Soft_Printf(void);
+void Sensor_Soft_Refresh(void);
 void Sensor_Conv_Printf();
 void Sensor_Position_Printf();
 void Sensor_SysID_Log(void);

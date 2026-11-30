@@ -73,6 +73,8 @@ MenuItem_t sensor_menu_items[] = {
     { .name = "Convolution",  .pfnActionCallback = Sensor_Conv_Printf },
 	{ .name = "Position",     .pfnActionCallback = Sensor_Position_Printf },
     { .name = "Update Thres", .pfnActionCallback = Update_Threshold },
+    { .name = "Soft Mode",    .pfnActionCallback = Update_Soft_Mode },
+    { .name = "Soft View",    .pfnActionCallback = Sensor_Soft_Printf },
     { .name = "IMU Test",     .pfnActionCallback = IMU_Test },
     { .name = "IMU Cali",     .pfnActionCallback = IMU_Calibrate_Menu },
     { .name = "SysID Log",    .pfnActionCallback = Sensor_SysID_Log }
@@ -545,6 +547,14 @@ __STATIC_INLINE void Update_Param_Menu(Data_TypeDef param_Data_Type,
 void Update_Threshold() {
 	Update_Param_Menu(DATA_UINT16, (uint32_t*) &(IR_Sensor.data->threshold),
 	NULL, "Threshold");
+}
+
+// 1 = 연속값 판정, 0 = 기존 threshold 판정 (SD 보정 파일에 함께 저장)
+void Update_Soft_Mode() {
+	Update_Param_Menu(DATA_UINT16, (uint32_t*) &(IR_Sensor.data->soft_mode), NULL, "Soft 1/Thr 0");
+	if (IR_Sensor.data->soft_mode > 1)
+		IR_Sensor.data->soft_mode = 1;
+	Sensor_Save_Calibration();
 }
 
 void Update_Line_Lost_Sum_Min() {

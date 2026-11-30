@@ -79,6 +79,7 @@ static const SDCard_ConfigEntry sensor_calib_table[] = {
         { "coef_bias_15",   (void*)&sensorData.normalized_coef_bias[15],    SDCFG_UINT16 },
         { "coef_bias_16",   (void*)&sensorData.normalized_coef_bias[16],    SDCFG_UINT16 },
         { "coef_bias_17",   (void*)&sensorData.normalized_coef_bias[17],    SDCFG_UINT16 },
+        { "soft_mode",      (void*)&sensorData.soft_mode,                   SDCFG_UINT16 },
 };
 // @formatter:on
 

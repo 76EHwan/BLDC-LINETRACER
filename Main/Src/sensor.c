@@ -32,6 +32,11 @@
 #define SENSOR_CONV_GAIN_DEFAULT 0.05f
 #endif
 
+// 연속값 판정 기본값 (1 = soft, 0 = 기존 threshold). 메뉴 Sensor > Soft Mode로 바꾸고 SD에 저장됨.
+#ifndef SENSOR_SOFT_DEFAULT
+#define SENSOR_SOFT_DEFAULT 1
+#endif
+
 #define CONV_IN_LEN		(LINE_N_SENSORS + 2) // Edge-replicated [IR_0, IR_0..15, IR_15]
 
 // @formatter:off
@@ -71,6 +76,7 @@ volatile SensorData_TypeDef sensorData = {
 		.mark_right = 0,
 		.conv = { 0 },
 		.conv_gain = SENSOR_CONV_GAIN_DEFAULT,
+		.soft_mode = SENSOR_SOFT_DEFAULT,
 };
 
 volatile Sensor_TypeDef IR_Sensor = {
@@ -288,6 +294,17 @@ static volatile float32_t g_mark_right_f = 0.0f;
 
 static uint32_t Soft_Update(void) {
 	uint32_t st = 0;
+	if (!IR_Sensor.data->soft_mode) {
+		// 기존 방식: 고정 threshold로 0/1. 아래 판정식이 그대로 '켜진 개수'가 되어 원래 로직과 같아진다.
+		const uint16_t th = IR_Sensor.data->threshold;
+		for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+			const uint8_t on = IR_Sensor.data->normalized[i] > th;
+			g_soft[i] = on ? 1.0f : 0.0f;
+			st |= (uint32_t) on << i;
+		}
+		IR_Sensor.data->state = st;
+		return st;
+	}
 	for (uint8_t i = 0; i < NUM_SENSORS; i++) {
 		float32_t span = g_ref_white - g_ref_black[i];
 		if (span < SOFT_MIN_SPAN)
@@ -317,6 +334,8 @@ static float32_t Soft_Sum(uint16_t mask) {
 // 라인이 아예 없으면 흰 기준이 바닥으로 내려와 폭이 SOFT_MIN_SPAN으로 줄고 → 비율이 0 → 로스트.
 static uint8_t g_soft_snap = 1;   // 주행 시작 첫 프레임은 바로 맞춤
 static void Soft_Ref_Track(void) {
+	if (!IR_Sensor.data->soft_mode)
+		return;
 	float32_t peak = 0.0f, floor_v = 255.0f;
 	for (uint8_t i = 0; i < NUM_SENSORS; i++) {
 		const float32_t v = (float32_t) IR_Sensor.data->normalized[i];
@@ -618,10 +637,10 @@ float32_t Sensor_Get_Position(void) {
 	uint16_t calc_mask = 0;
 	for (int8_t i = calc_start; i <= calc_end; i++)
 		calc_mask |= (uint16_t) (1U << i);
-	const float32_t soft_sum255 = Soft_Sum(calc_mask) * 255.0f;
-	(void) raw_sum;
+	// 기존 모드는 원래대로 정규화 값 합으로 판단
+	const float32_t lit_sum = IR_Sensor.data->soft_mode ? Soft_Sum(calc_mask) * 255.0f : (float32_t) raw_sum;
 
-	if (soft_sum255 > (float32_t) IR_Sensor.data->line_lost_sum_min) {
+	if (lit_sum > (float32_t) IR_Sensor.data->line_lost_sum_min) {
 		IR_Sensor.is_lost_position = 0;
 		lost_counter = 0;
 
@@ -1057,6 +1076,8 @@ void Sensor_State_Printf() {
 	uint8_t i = 0;
 	LCD_Printf(0, 0, "Sensor State");
 	while (Button_Get_Input() != INPUT_CMD_K_HOLD) {
+		if (i == 0)
+			Sensor_Soft_Refresh();   // state는 판정 단계에서 만들어지므로 화면용으로 직접 갱신
 		char state = (IR_Sensor.data->state & 0x01 << i) ? '1' : '0';
 		if (i < LINE_N_SENSORS)
 			LCD_Printf(i, 2, "%c", state);
@@ -1065,6 +1086,35 @@ void Sensor_State_Printf() {
 		if (i == 17)
 			LCD_Printf(15, 3, "%c", state);
 		i = (i + 1) % 18;
+	}
+	LCD_Clear();
+	Sensor_Stop();
+	Button_Wait_Release(&btn_k);
+}
+
+// 판정 단계(state, 점등 비율, 흰/검 기준)를 주행 없이 갱신 (메뉴 화면용)
+void Sensor_Soft_Refresh(void) {
+	Soft_Ref_Track();
+	(void) Soft_Update();
+}
+
+// Soft View: 실시간 흰 기준, 채널별 점등 비율(0~9), 채널별 검정 기준
+//   2행: 라인 16채널 비율 x9 (9 = 완전 흰색), 3행: 좌/우 마커 센서
+//   5~9행: 채널별 검정 기준 (정규화 단위), 4개씩
+void Sensor_Soft_Printf(void) {
+	Sensor_Start();
+	g_soft_snap = 1;
+	LCD_Printf(0, 0, "Soft View");
+	while (Button_Get_Input() != INPUT_CMD_K_HOLD) {
+		Sensor_Soft_Refresh();
+		LCD_Printf(0, 1, "%s W:%3d   ", IR_Sensor.data->soft_mode ? "SOFT" : "THR ", (int) g_ref_white);
+		for (uint8_t i = 0; i < LINE_N_SENSORS; i++)
+			LCD_Printf(i, 2, "%d", (int) (g_soft[i] * 9.0f + 0.5f));
+		LCD_Printf(0, 3, "L:%d", (int) (g_soft[LEFT_MARK_SENSOR_INDEX] * 9.0f + 0.5f));
+		LCD_Printf(12, 3, "R:%d", (int) (g_soft[RIGHT_MARK_SENSOR_INDEX] * 9.0f + 0.5f));
+		for (uint8_t i = 0; i < NUM_SENSORS; i++)
+			LCD_Printf((i & 0x3) * 4, 5 + i / 4, "%03d", (int) g_ref_black[i]);
+		HAL_Delay(20);
 	}
 	LCD_Clear();
 	Sensor_Stop();
